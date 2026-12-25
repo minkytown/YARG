@@ -1,6 +1,5 @@
-﻿using YARG.Settings.Customization;
-using YARG.Input;
 ﻿using System;
+using YARG.Input;
 using System.Collections.Generic;
 using System.IO;
 using Cysharp.Threading.Tasks;
@@ -13,6 +12,7 @@ using YARG.Core.Engine.Vocals;
 using YARG.Core.Logging;
 using YARG.Core.Replays;
 using YARG.Input.Bindings;
+using YARG.Settings.Customization;
 using YARG.Gameplay.HUD;
 using YARG.Gameplay.Player;
 using YARG.Menu;

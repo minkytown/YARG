@@ -1,4 +1,6 @@
-#if (UNITY_EDITOR_LINUX || UNITY_STANDALONE_LINUX || UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX || UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN)
+#if UNITY_EDITOR_LINUX || (UNITY_STANDALONE_LINUX && !UNITY_EDITOR)
+#define LINUX_VIDEO
+#elif UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX || UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
 #define VLC_SUPPORTED
 #endif
 
@@ -9,13 +11,10 @@ using UnityEngine.Video;
 using YARG.Core.Logging;
 
 /// <summary>
-/// Video player wrapper that tries VLC (via vlc-unity) first,
-/// falling back to Unity's built-in VideoPlayer if VLC native
-/// binaries are not available. On platforms without a native plugin
-/// (e.g. WSA), the VLC code path is compiled out entirely
-/// (see VLC_SUPPORTED) and the class behaves as a thin Unity VideoPlayer wrapper.
+/// Presents background video on the venue texture. Linux uses Unity for VP8
+/// and streams other local formats into the same texture with FFmpeg.
 /// </summary>
-public class YargVideoPlayer : MonoBehaviour
+public partial class YargVideoPlayer : MonoBehaviour
 {
     [SerializeField] private VideoPlayer _unityVideoPlayer;
 
@@ -63,6 +62,12 @@ public class YargVideoPlayer : MonoBehaviour
 
     private string _url = "";
     private bool _isLooping = false;
+#if LINUX_VIDEO
+    private const double MaximumUnityClockDrift = 0.5;
+    private const double UnityClockCorrectionInterval = 1;
+    private double _nextClockCorrection;
+    private long _uploadedFrames;
+#endif
     private bool _playerEnabled = true;
     private bool _pictureHidden;
     private bool _playbackFailed;
@@ -142,6 +147,14 @@ public class YargVideoPlayer : MonoBehaviour
         set
         {
             _playerEnabled = value;
+#if LINUX_VIDEO
+            if (!value) _probe?.Cancel();
+            if (_decoder != null)
+            {
+                if (!value) StopFrames();
+                return;
+            }
+#endif
 #if VLC_SUPPORTED
             if (_usingVLC)
             {
@@ -176,6 +189,9 @@ public class YargVideoPlayer : MonoBehaviour
             {
                 return 0;
             }
+#endif
+#if LINUX_VIDEO
+            if (_decoder != null) return _frameClock;
 #endif
             return _unityVideoPlayer.time;
         }
@@ -217,12 +233,21 @@ public class YargVideoPlayer : MonoBehaviour
             return;
         }
 #endif
+#if LINUX_VIDEO
+        if (_decoder != null)
+        {
+            SeekFrames(target);
+            return;
+        }
+#endif
         _unityVideoPlayer.time = target;
     }
 
     public double length
     {
-#if VLC_SUPPORTED
+#if LINUX_VIDEO
+        get => _decoder?.Duration ?? _unityVideoPlayer.length;
+#elif VLC_SUPPORTED
         get => usingVlc ? _vlcPlayer.Duration / 1000.0 : _unityVideoPlayer.length;
 #else
         get => _unityVideoPlayer.length;
@@ -231,7 +256,9 @@ public class YargVideoPlayer : MonoBehaviour
 
     public float playbackSpeed
     {
-#if VLC_SUPPORTED
+#if LINUX_VIDEO
+        get => _decoder != null ? _frameSpeed : _unityVideoPlayer.playbackSpeed;
+#elif VLC_SUPPORTED
         get => usingVlc ? _vlcPlayer.MediaPlayer.Rate : _unityVideoPlayer.playbackSpeed;
 #else
         get => _unityVideoPlayer.playbackSpeed;
@@ -247,6 +274,9 @@ public class YargVideoPlayer : MonoBehaviour
             {
                 _unityVideoPlayer.playbackSpeed = value;
             }
+#elif LINUX_VIDEO
+            _frameSpeed = value;
+            if (_decoder == null) _unityVideoPlayer.playbackSpeed = value;
 #else
             if (_unityVideoPlayer != null)
             {
@@ -258,7 +288,14 @@ public class YargVideoPlayer : MonoBehaviour
 
     public bool isLooping
     {
-#if VLC_SUPPORTED
+#if LINUX_VIDEO
+        get => _decoder != null ? _isLooping : _unityVideoPlayer.isLooping;
+        set
+        {
+            _isLooping = value;
+            if (_decoder == null) _unityVideoPlayer.isLooping = value;
+        }
+#elif VLC_SUPPORTED
         get => _usingVLC ? _isLooping : _unityVideoPlayer.isLooping;
         set
         {
@@ -276,7 +313,9 @@ public class YargVideoPlayer : MonoBehaviour
 
     public bool isPaused
     {
-#if VLC_SUPPORTED
+#if LINUX_VIDEO
+        get => _decoder != null ? !_framesPlaying : !_unityVideoPlayer.isPlaying;
+#elif VLC_SUPPORTED
         get => usingVlc ? !_vlcPlayer.MediaPlayer.IsPlaying : !_unityVideoPlayer.isPlaying;
 #else
         get => !_unityVideoPlayer.isPlaying;
@@ -302,6 +341,8 @@ public class YargVideoPlayer : MonoBehaviour
     {
 #if VLC_SUPPORTED
         get => usingVlc ? _timeWatch.PicturesPresented : (long) _unityVideoPlayer.frame;
+#elif LINUX_VIDEO
+        get => _decoder != null ? _uploadedFrames : _unityVideoPlayer.frame;
 #else
         get => (long) _unityVideoPlayer.frame;
 #endif
@@ -315,6 +356,8 @@ public class YargVideoPlayer : MonoBehaviour
     public double presentedPictureTime =>
 #if VLC_SUPPORTED
         usingVlc ? _timeWatch.PresentedPictureTime : double.NaN;
+#elif LINUX_VIDEO
+        _decoder != null && _decoder.Presented >= 0 ? _decoder.Presented : double.NaN;
 #else
         double.NaN;
 #endif
@@ -347,6 +390,9 @@ public class YargVideoPlayer : MonoBehaviour
         {
             if (usingVlc)
                 return resumePictureTime;
+#if LINUX_VIDEO
+            if (_decoder != null) return _decoder.Presented;
+#endif
             if (_unityVideoPlayer.frame >= 0 && _unityVideoPlayer.frameRate > 0)
                 return _unityVideoPlayer.frame / (double) _unityVideoPlayer.frameRate;
             return time;
@@ -355,6 +401,13 @@ public class YargVideoPlayer : MonoBehaviour
 
     public void SynchronizeUnitySourceTime(double sourceTime)
     {
+#if LINUX_VIDEO
+        if (_decoder != null)
+        {
+            if (_framesPlaying && !_frameSeek) _sourceClock = Math.Max(0, sourceTime);
+            return;
+        }
+#endif
         if (usingVlc || !_unityVideoPlayer.isPrepared || !_unityVideoPlayer.isPlaying)
             return;
 
@@ -428,6 +481,20 @@ public class YargVideoPlayer : MonoBehaviour
             return;
         }
 #endif
+#if LINUX_VIDEO
+        _unityPreparing = true;
+        PrepareLinuxVideo();
+#else
+        PrepareUnityVideo();
+#endif
+    }
+
+    private void PrepareUnityVideo()
+    {
+#if LINUX_VIDEO
+        _unityVideoPlayer.enabled = true;
+        _unityVideoPlayer.audioOutputMode = VideoAudioOutputMode.None;
+#endif
         // Unity VideoPlayer path. Works identically on Windows (VLC compiled out) and
         // on the VLC fallback path, so it must fully configure the player itself:
         // SwitchToVideoPlayerFallback (which also set renderMode) is VLC-only.
@@ -461,6 +528,13 @@ public class YargVideoPlayer : MonoBehaviour
 
     public void Play()
     {
+#if LINUX_VIDEO
+        if (_decoder != null)
+        {
+            PlayFrames();
+            return;
+        }
+#endif
         if (_playbackFailed) return;
 #if VLC_SUPPORTED
         if (usingVlc)
@@ -478,6 +552,13 @@ public class YargVideoPlayer : MonoBehaviour
 
     public void Pause()
     {
+#if LINUX_VIDEO
+        if (_decoder != null)
+        {
+            _framesPlaying = false;
+            return;
+        }
+#endif
 #if VLC_SUPPORTED
         if (usingVlc)
         {
@@ -495,6 +576,14 @@ public class YargVideoPlayer : MonoBehaviour
 
     public void Stop()
     {
+#if LINUX_VIDEO
+        _probe?.Cancel();
+        if (_decoder != null)
+        {
+            StopFrames();
+            return;
+        }
+#endif
         _playbackEnded = false;
 #if VLC_SUPPORTED
         if (usingVlc)
@@ -568,6 +657,15 @@ public class YargVideoPlayer : MonoBehaviour
     // and the two have no defined order, so blitting in Update shows the previous frame's picture.
     private void LateUpdate()
     {
+#if LINUX_VIDEO
+        if (_decoder != null)
+        {
+            UpdateLinuxFrames();
+            if (!_pictureHidden && _frameTexture != null && _targetTexture != null)
+                Graphics.Blit(_frameTexture, _targetTexture);
+            return;
+        }
+#endif
         BlitToTargetTexture();
     }
 
@@ -824,6 +922,9 @@ public class YargVideoPlayer : MonoBehaviour
 
     private void OnDestroy()
     {
+#if LINUX_VIDEO
+        ReleaseLinuxVideo();
+#endif
 #if VLC_SUPPORTED
         if (_vlcPlayer != null)
         {
