@@ -2,7 +2,7 @@ name: Linux test AppImage
 on:
   workflow_dispatch:
   push:
-    branches: [remote-music-library]
+    branches: [remote-music-library, review/ci-1225]
     paths:
       - '.github/workflows/linux-appimage.yml'
       - 'scripts/AppImage/**'
